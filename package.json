@@ -1,0 +1,1 @@
+{"description":"Extract dominant colors from an image with median-cut quantization, WCAG text-color suggestions, and CSS variables export. Runs locally; not AI-powered.","license":"MIT","name":"image-palette-extractor","scripts":{"test":"node --test"},"type":"module","version":"0.1.0"}
