@@ -1,0 +1,117 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Image Palette Extractor</title>
+<style>
+  body { font-family: system-ui, sans-serif; margin: 2rem auto; max-width: 880px; padding: 0 1rem; color: #1a1a2e; }
+  #drop { border: 2px dashed #888; border-radius: 12px; padding: 2rem; text-align: center; cursor: pointer; }
+  #drop.over { border-color: #4f52f0; background: #eef; }
+  canvas#preview { max-width: 100%; border-radius: 8px; margin-top: 1rem; }
+  #swatches { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 12px; margin-top: 1rem; }
+  .sw { border-radius: 10px; padding: 14px; min-height: 84px; cursor: pointer; border: 1px solid #0002; }
+  .sw b { font-size: 1.05rem; } .sw small { display: block; margin-top: 4px; opacity: .85; }
+  pre { background: #111; color: #eee; padding: 1rem; border-radius: 8px; overflow-x: auto; }
+  button { padding: .5rem 1rem; border-radius: 8px; border: 1px solid #888; background: #fff; cursor: pointer; }
+  .note { color: #555; }
+</style>
+</head>
+<body>
+<h1>Image Palette Extractor</h1>
+<p>Drop an image to extract its dominant colors (HEX, share of the image, and a readable
+black-or-white text color for each swatch). Median-cut quantization, runs entirely in your
+browser — <b>no upload, no AI model, no data leaves this page</b>.</p>
+<div id="drop">Drop an image here, or click to choose one<input type="file" id="file" accept="image/*" hidden></div>
+<p><button id="sample">Load sample image</button>
+<label>Colors <select id="count"><option>4</option><option selected>6</option><option>8</option><option>12</option></select></label>
+<button id="copyCss">Copy CSS variables</button></p>
+<canvas id="preview" width="640" height="360"></canvas>
+<div id="swatches"></div>
+<pre id="css"></pre>
+<p class="note">Click a swatch to copy its HEX value. Source code and tests:
+<a href="https://github.com/isabellahapman/image-palette-extractor">GitHub repository</a></p>
+<script>
+// Median-cut quantization (same algorithm as src/palette.js in the repository).
+function toHex(c){return '#'+c.map(v=>Math.round(v).toString(16).padStart(2,'0')).join('');}
+function lum([r,g,b]){const f=v=>{v/=255;return v<=0.03928?v/12.92:((v+0.055)/1.055)**2.4;};return .2126*f(r)+.7152*f(g)+.0722*f(b);}
+function contrast(a,b){const x=lum(a),y=lum(b);return (Math.max(x,y)+.05)/(Math.min(x,y)+.05);}
+function extract(pixels,count){
+  const usable=pixels.filter(p=>p[3]===undefined||p[3]>=128);
+  if(!usable.length)return[];
+  let boxes=[usable.map(p=>[p[0],p[1],p[2]])];
+  const range=(box,ch)=>{let lo=255,hi=0;for(const p of box){lo=Math.min(lo,p[ch]);hi=Math.max(hi,p[ch]);}return hi-lo;};
+  while(boxes.length<count){
+    let best=-1,score=0,ch=0;
+    boxes.forEach((box,i)=>{if(box.length<2)return;for(let c=0;c<3;c++){const s=box.length*range(box,c);if(s>score){score=s;best=i;ch=c;}}});
+    if(best<0||score===0)break;
+    const box=boxes.splice(best,1)[0].sort((a,b)=>a[ch]-b[ch]);
+    const mid=Math.floor(box.length/2);boxes.push(box.slice(0,mid),box.slice(mid));
+  }
+  // k-means refinement of the median-cut seeds (same as src/palette.js).
+  let centroids=boxes.map(box=>[0,1,2].map(c=>box.reduce((s,p)=>s+p[c],0)/box.length));
+  let counts=centroids.map(()=>0);
+  for(let iter=0;iter<12;iter++){
+    const sums=centroids.map(()=>[0,0,0]);counts=centroids.map(()=>0);
+    for(const p of usable){
+      let nearest=0,best=Infinity;
+      centroids.forEach((c,i)=>{const d=(p[0]-c[0])**2+(p[1]-c[1])**2+(p[2]-c[2])**2;if(d<best){best=d;nearest=i;}});
+      counts[nearest]++;sums[nearest][0]+=p[0];sums[nearest][1]+=p[1];sums[nearest][2]+=p[2];
+    }
+    const next=centroids.map((c,i)=>counts[i]?sums[i].map(s=>s/counts[i]):c);
+    const moved=next.some((c,i)=>c.some((v,ch)=>Math.abs(v-centroids[i][ch])>0.5));
+    centroids=next;if(!moved)break;
+  }
+  return centroids.map((c,i)=>{
+    const rgb=c.map(Math.round);
+    const onBlack=contrast(rgb,[0,0,0]),onWhite=contrast(rgb,[255,255,255]);
+    return{rgb,hex:toHex(rgb),share:counts[i]/usable.length,
+      text:onBlack>=onWhite?'#000000':'#ffffff',ratio:Math.max(onBlack,onWhite)};
+  }).filter(c=>c.share>0).sort((a,b)=>b.share-a.share);
+}
+const canvas=document.getElementById('preview'),ctx=canvas.getContext('2d',{willReadFrequently:true});
+function analyze(){
+  const w=canvas.width,h=canvas.height,data=ctx.getImageData(0,0,w,h).data,pixels=[];
+  for(let i=0;i<data.length;i+=16)pixels.push([data[i],data[i+1],data[i+2],data[i+3]]);
+  const palette=extract(pixels,Number(document.getElementById('count').value));
+  document.getElementById('swatches').innerHTML=palette.map(c=>
+    `<div class="sw" data-hex="${c.hex}" style="background:${c.hex};color:${c.text}">
+     <b>${c.hex}</b><small>rgb(${c.rgb.join(', ')}) · ${(c.share*100).toFixed(1)}% of image</small>
+     <small>text ${c.text} · contrast ${c.ratio.toFixed(2)}:1</small></div>`).join('');
+  document.querySelectorAll('.sw').forEach(el=>el.onclick=()=>navigator.clipboard&&navigator.clipboard.writeText(el.dataset.hex));
+  document.getElementById('css').textContent=':root {\n'+palette.map((c,i)=>`  --color-${i+1}: ${c.hex};`).join('\n')+'\n}';
+}
+function loadSample(){
+  canvas.width=640;canvas.height=360;
+  const g=ctx.createLinearGradient(0,0,640,360);
+  g.addColorStop(0,'#0b3d5c');g.addColorStop(.45,'#1b9aaa');g.addColorStop(.75,'#f4d35e');g.addColorStop(1,'#ee6c4d');
+  ctx.fillStyle=g;ctx.fillRect(0,0,640,360);
+  ctx.fillStyle='#ffffff';ctx.beginPath();ctx.arc(500,90,46,0,7);ctx.fill();
+  ctx.fillStyle='#123524';ctx.beginPath();ctx.moveTo(0,360);ctx.lineTo(220,180);ctx.lineTo(430,360);ctx.fill();
+  analyze();
+}
+function loadFile(file){
+  if(!file)return;
+  const img=new Image();
+  img.onload=()=>{
+    const scale=Math.min(1,640/img.width,480/img.height);
+    canvas.width=Math.max(1,Math.round(img.width*scale));
+    canvas.height=Math.max(1,Math.round(img.height*scale));
+    ctx.drawImage(img,0,0,canvas.width,canvas.height);
+    URL.revokeObjectURL(img.src);analyze();
+  };
+  img.src=URL.createObjectURL(file);
+}
+const drop=document.getElementById('drop'),file=document.getElementById('file');
+drop.onclick=()=>file.click();
+file.onchange=()=>loadFile(file.files[0]);
+drop.ondragover=e=>{e.preventDefault();drop.classList.add('over');};
+drop.ondragleave=()=>drop.classList.remove('over');
+drop.ondrop=e=>{e.preventDefault();drop.classList.remove('over');loadFile(e.dataTransfer.files[0]);};
+document.getElementById('sample').onclick=loadSample;
+document.getElementById('count').onchange=analyze;
+document.getElementById('copyCss').onclick=()=>navigator.clipboard&&navigator.clipboard.writeText(document.getElementById('css').textContent);
+loadSample();
+</script>
+</body>
+</html>
